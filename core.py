@@ -1,3 +1,4 @@
+import os
 import time
 import struct
 from operator import itemgetter
@@ -7,7 +8,19 @@ MAX_PROG_SIZE = 960
 
 first = itemgetter(0)
 second = itemgetter(1)
-third = itemgetter(2)
+
+
+def load_dotenv(path: str = ".env") -> None:
+    """Подгружает переменные из файла .env в os.environ."""
+    if not os.path.exists(path):
+        return
+    with open(path, "r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
 def lerp(a: int, b: int, t: float) -> int:

@@ -6,10 +6,10 @@ import uuid
 import json
 import urllib.request
 import urllib.parse
-from core import compile_script
+from core import compile_script, load_dotenv
 
-GIGACHAT_OAUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
-GIGACHAT_CHAT_URL = "https://gigachat.devices.sberbank.ru/api/v1/chat/completions"
+GIGACHAT_OAUTH_URL = "https://" "ngw.devices.sberbank.ru:9443/api/v2/oauth"
+GIGACHAT_CHAT_URL = "https://" "gigachat.devices.sberbank.ru/api/v1/chat/completions"
 
 SYSTEM_PROMPT = """Ты — инженер световых эффектов для адресной ленты из 6 светодиодов (индексы 0..5).
 Перед написанием кода мысленно просимулируй, как команды последовательно меняют цвета пикселей в буфере, чтобы нужные цвета не затирали друг друга!
@@ -39,22 +39,8 @@ RESTART                                       (0 чисел)  Всегда ст�
 5. Итоговый размер программы не должен превышать 960 байт (используй 6-10 шагов в GRAD_FADE/GRAD_PIXEL).
 """
 
-# Кэш временного токена (живёт 30 минут)
 _cached_token: str | None = None
 _token_expires_at: float = 0.0
-
-
-def _load_dotenv(path: str = ".env") -> None:
-    """Подгружает переменные из файла .env рядом со скриптом."""
-    if not os.path.exists(path):
-        return
-    with open(path, "r", encoding="utf-8") as f:
-        for raw_line in f:
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
 def clean_llm_output(text: str) -> str:
@@ -65,8 +51,41 @@ def clean_llm_output(text: str) -> str:
     return text.replace("```", "").strip()
 
 
+def find_local_qwen(base_url: str) -> str | None:
+    """Проверяет сервер Ollama (локальный или по Hamachi) и ищет модель Qwen."""
+    try:
+        req = urllib.request.Request(f"{base_url}/api/tags", method="GET")
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            models = [m.get("name", "") for m in data.get("models", [])]
+            for preferred in ("qwen2.5-coder", "qwen2.5", "qwen"):
+                for name in models:
+                    if preferred in name.lower():
+                        return name
+            return next(iter(models), None)
+    except Exception:
+        return None
+
+
+def _chat_ollama(base_url: str, model: str, messages: list[dict[str, str]]) -> str:
+    payload = {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        "options": {"temperature": 0.3},
+    }
+    req = urllib.request.Request(
+        f"{base_url}/api/chat",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        return data["message"]["content"]
+
+
 def _get_ssl_context() -> ssl.SSLContext:
-    """Контекст SSL без строгой проверки корневого сертификата Минцифры."""
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -74,7 +93,6 @@ def _get_ssl_context() -> ssl.SSLContext:
 
 
 def _get_access_token(auth_key: str, scope: str = "GIGACHAT_API_PERS") -> str:
-    """Обменивает Authorization key на временный access_token с кэшированием."""
     global _cached_token, _token_expires_at
 
     if _cached_token and time.time() < _token_expires_at - 60:
@@ -96,7 +114,6 @@ def _get_access_token(auth_key: str, scope: str = "GIGACHAT_API_PERS") -> str:
     with urllib.request.urlopen(req, context=_get_ssl_context(), timeout=20) as resp:
         data = json.loads(resp.read().decode("utf-8"))
         _cached_token = data["access_token"]
-        # Срок жизни токена Сбера обычно 30 минут (expires_at приходит в мс)
         expires_ms = data.get("expires_at")
         if expires_ms:
             _token_expires_at = float(expires_ms) / 1000.0
@@ -129,21 +146,27 @@ def _chat_gigachat(access_token: str, messages: list[dict[str, str]], model: str
         return first_choice.get("message", {}).get("content", "")
 
 
-def generate_effect(prompt: str, force_g4f: bool = False, max_retries: int = 3, log_fn=print) -> tuple[str, bytearray]:
-    """Генерирует код эффекта через GigaChat API и валидирует через компилятор."""
-    _load_dotenv()
+def generate_effect(prompt: str, max_retries: int = 3, log_fn=print) -> tuple[str, bytearray]:
+    """Сначала ищет локальный/сетевой Qwen в Ollama, при недоступности переключается на GigaChat."""
+    load_dotenv()
+
+    ollama_url = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
+    local_model = find_local_qwen(ollama_url)
+
     auth_key = os.getenv("GIGACHAT_AUTH_KEY", "").strip()
     scope = os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS").strip()
-    model = os.getenv("GIGACHAT_MODEL", "GigaChat").strip()
+    giga_model = os.getenv("GIGACHAT_MODEL", "GigaChat").strip()
+    giga_token: str | None = None
 
-    if not auth_key:
-        raise RuntimeError(
-            "Не найден ключ GigaChat! Создайте файл .env рядом с main.py и добавьте:\n"
-            "GIGACHAT_AUTH_KEY=ваш_ключ_авторизации_в_base64"
-        )
-
-    log_fn("[AI] Получение токена доступа GigaChat...")
-    token = _get_access_token(auth_key, scope=scope)
+    if local_model:
+        log_fn(f"[AI] Используется Ollama ({ollama_url}): {local_model}")
+    else:
+        if not auth_key:
+            raise RuntimeError(
+                "Локальный Qwen недоступен и не задан GIGACHAT_AUTH_KEY в .env!"
+            )
+        log_fn("[AI] Локальный Qwen не найден, переключение на GigaChat...")
+        giga_token = _get_access_token(auth_key, scope=scope)
 
     messages: list[dict[str, str]] = [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -151,10 +174,23 @@ def generate_effect(prompt: str, force_g4f: bool = False, max_retries: int = 3, 
     ]
 
     for attempt in range(1, max_retries + 1):
-        log_fn(f"[AI] Запрос к {model} (попытка {attempt}/{max_retries})...")
-        raw_code = _chat_gigachat(token, messages, model=model)
+        try:
+            if local_model:
+                log_fn(f"[AI] Запрос к {local_model} (попытка {attempt}/{max_retries})...")
+                raw_code = _chat_ollama(ollama_url, local_model, messages)
+            else:
+                log_fn(f"[AI] Запрос к {giga_model} (попытка {attempt}/{max_retries})...")
+                raw_code = _chat_gigachat(giga_token, messages, model=giga_model)
+        except Exception as e:
+            if local_model and auth_key:
+                log_fn(f"[AI] Ошибка Ollama ({e}), переключение на GigaChat...")
+                local_model = None
+                giga_token = _get_access_token(auth_key, scope=scope)
+                continue
+            raise
+
         if not raw_code.strip():
-            raise ValueError("GigaChat вернул пустой ответ.")
+            raise ValueError("Модель вернула пустой ответ.")
 
         code = clean_llm_output(raw_code)
 
@@ -173,5 +209,5 @@ def generate_effect(prompt: str, force_g4f: bool = False, max_retries: int = 3, 
                 ),
             })
 
-    raise RuntimeError("Не удалось получить корректный код от GigaChat за отведённое число попыток.")
+    raise RuntimeError("Не удалось получить корректный код за отведённое число попыток.")
 

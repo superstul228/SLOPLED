@@ -1,6 +1,13 @@
 import os
 import glob
-from core import compile_script, upload_bytecode, send_var, bytecode_to_hex, MAX_PROG_SIZE
+from core import (
+    compile_script,
+    upload_bytecode,
+    send_var,
+    bytecode_to_hex,
+    load_dotenv,
+    MAX_PROG_SIZE,
+)
 from ai import generate_effect
 
 DEFAULT_PORT = "/dev/ttyUSB0"
@@ -12,17 +19,17 @@ def detect_ports() -> list[str]:
 
 
 def print_header(port: str, baud: int) -> None:
-    print("\n" + "=" * 54)
+    print("\n" + "=" * 56)
     print(f"  NeoPixel Studio | Порт: {port} ({baud} бод)")
-    print("=" * 54)
-    print("  1. Сгенерировать эффект через ИИ и загрузить")
+    print("=" * 56)
+    print("  1. Сгенерировать эффект через ИИ (Qwen -> GigaChat)")
     print("  2. Скомпилировать и загрузить .txt файл")
     print("  3. Загрузить режим шкалы уведомлений (BAR %0)")
-    print("  4. Отправить число в регистр V0..V3 (тест уведомлений)")
+    print("  4. Отправить число в регистр V0..V3 (тест шкалы)")
     print("  5. Выключить ленту (очистить EEPROM-эффект)")
     print("  6. Сменить COM/USB порт")
     print("  0. Выход")
-    print("-" * 54)
+    print("-" * 56)
 
 
 def action_ai_generate(port: str, baud: int) -> None:
@@ -30,11 +37,8 @@ def action_ai_generate(port: str, baud: int) -> None:
     if not prompt:
         return
 
-    mode = input("Бэкенд [Enter — авто (Qwen -> g4f), 1 — только g4f]: ").strip()
-    force_g4f = (mode == "1")
-
     try:
-        code, bytecode = generate_effect(prompt, force_g4f=force_g4f)
+        code, bytecode = generate_effect(prompt)
         print(f"\n--- Результат ({len(bytecode)} / {MAX_PROG_SIZE} байт) ---")
         print(code)
         print("-" * 45)
@@ -86,7 +90,7 @@ def action_setup_notify_mode(port: str, baud: int) -> None:
     try:
         bytecode = compile_script(script)
         if upload_bytecode(port, baud, bytecode):
-            print("Режим индикатора уведомлений (V0) активирован и сохранён в EEPROM!")
+            print("Режим индикатора (V0) активирован и сохранён в EEPROM!")
     except Exception as e:
         print(f"Ошибка: {e}")
 
@@ -120,11 +124,12 @@ def action_select_port(current_port: str) -> str:
 
 
 def main() -> None:
+    load_dotenv()
     ports = detect_ports()
-    port = next(iter(ports), DEFAULT_PORT)
+    auto_port = next(iter(ports), DEFAULT_PORT)
 
-
-    baud = DEFAULT_BAUD
+    port = os.getenv("SERIAL_PORT", "").strip() or auto_port
+    baud = int(os.getenv("SERIAL_BAUD", str(DEFAULT_BAUD)).strip())
 
     while True:
         print_header(port, baud)
